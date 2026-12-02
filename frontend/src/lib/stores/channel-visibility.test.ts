@@ -128,6 +128,68 @@ describe("channel visibility", () => {
     expect(selection(store, "Gaze").visibleIndices).toEqual([]);
   });
 
+  it("resets equal final labels when the supplied generation changes", () => {
+    const store = createChannelVisibilityStore();
+    store.syncLayout("EEG", ["a", "b"], 1);
+    store.setAllVisible("EEG", false);
+    store.syncLayout("Gaze", ["x"], 1);
+    store.setAllVisible("Gaze", false);
+
+    // The panel missed an intervening layout while it was unmounted.
+    store.syncLayout("EEG", ["a", "b"], 3);
+
+    expect(selection(store).visibleIndices).toEqual([0, 1]);
+    expect(selection(store).layoutGeneration).toBe(3);
+    expect(selection(store, "Gaze").visibleIndices).toEqual([]);
+  });
+
+  it.each(["toggle", "setVisible", "setAllVisible"] as const)(
+    "preserves the generation through %s and equal-layout syncs",
+    (operation) => {
+      const store = createChannelVisibilityStore();
+      store.syncLayout("EEG", ["a", "b"], 0);
+      if (operation === "toggle") {
+        store.toggle("EEG", 0);
+      } else if (operation === "setVisible") {
+        store.setVisible("EEG", 0, false);
+      } else {
+        store.setAllVisible("EEG", false);
+      }
+      const before = get(store);
+
+      store.syncLayout("EEG", ["a", "b"]);
+      store.syncLayout("EEG", ["a", "b"], 0);
+
+      expect(get(store)).toBe(before);
+      expect(selection(store).layoutGeneration).toBe(0);
+      expect(selection(store).visible[0]).toBe(false);
+    },
+  );
+
+  it("still resets changed labels when the generation is unchanged or omitted", () => {
+    const store = createChannelVisibilityStore();
+    store.syncLayout("EEG", ["a", "b"], 1);
+    store.setAllVisible("EEG", false);
+
+    store.syncLayout("EEG", ["b", "a"], 1);
+    expect(selection(store).visibleIndices).toEqual([0, 1]);
+    store.setAllVisible("EEG", false);
+
+    store.syncLayout("EEG", ["a", "b"]);
+    expect(selection(store).visibleIndices).toEqual([0, 1]);
+  });
+
+  it("adopts a supplied generation for an existing label-only selection", () => {
+    const store = createChannelVisibilityStore();
+    store.syncLayout("EEG", ["a"]);
+    store.toggle("EEG", 0);
+
+    store.syncLayout("EEG", ["a"], 1);
+
+    expect(selection(store).visibleIndices).toEqual([0]);
+    expect(selection(store).layoutGeneration).toBe(1);
+  });
+
   it("copies incoming labels so mutation cannot bypass layout resets", () => {
     const store = createChannelVisibilityStore();
     const labels = ["a", "b"];

@@ -60,10 +60,14 @@ export interface StreamMarker {
  * channel per row, with `timestamps` and `values` empty. `latest` is the raw
  * last row of the most recent non-empty batch. `sampleCount` counts rows
  * cumulatively through trimming, resets, and clearing.
+ * `layoutGeneration` starts at 1 and advances on every ordered-label change
+ * during ingestion, even if intermediate layouts are never published. It is
+ * optional for histories supplied by callers; ingested histories always have it.
  */
 export interface StreamHistory {
   category: StreamCategory;
   channel_labels: string[];
+  layoutGeneration?: number;
   timestamps: number[];
   values: number[][];
   latest: SampleValue[];
@@ -305,11 +309,14 @@ export function createStreamStores(
           ? classifications[name]
           : undefined;
         const current = classifyStream(previous, stream);
+        const layoutChanged =
+          previous !== undefined &&
+          !sameLabels(previous.channelLabels, current.channelLabels);
         const reset =
           previous === undefined ||
+          layoutChanged ||
           previous.category !== current.category ||
-          previous.streamType !== current.streamType ||
-          !sameLabels(previous.channelLabels, current.channelLabels);
+          previous.streamType !== current.streamType;
         defineOwn(classifications, name, current);
         latestSamples.set(name, stream);
         let history = streamHistory.get(name);
@@ -317,6 +324,7 @@ export function createStreamStores(
           history = {
             category: current.category,
             channel_labels: [],
+            layoutGeneration: 1,
             timestamps: [],
             values: [],
             latest: [],
@@ -324,6 +332,8 @@ export function createStreamStores(
             sampleCount: 0,
           };
           streamHistory.set(name, history);
+        } else if (layoutChanged) {
+          history.layoutGeneration = (history.layoutGeneration ?? 0) + 1;
         }
         appendBatch(history, stream, current.category, reset);
       }

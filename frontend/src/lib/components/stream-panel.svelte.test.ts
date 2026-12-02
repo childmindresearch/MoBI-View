@@ -159,6 +159,11 @@ describe("stream panel", () => {
   it("mounts labelled controls, shared colors/units, chart, and latest readings together", () => {
     const h = makeHistory();
     setup(h);
+    expect(
+      [...document.querySelectorAll("label")].map((label) =>
+        label.textContent?.replace(/\s+/g, " ").trim(),
+      ),
+    ).toEqual(["Channel 1: Alpha (µV)", "Channel 2: Beta (mV)"]);
     expect(checkbox("Alpha").checked).toBe(true);
     expect(checkbox("Alpha").parentElement?.textContent).toContain("µV");
     const swatch =
@@ -181,6 +186,59 @@ describe("stream panel", () => {
     ).toBe(true);
     expect(charts[0].data[0]).toBe(h.timestamps);
     expect(charts[0].data[1]).toBe(h.values[0]);
+  });
+
+  it("uniquely numbers blank and duplicate labels and filters by original channel index", () => {
+    const h = makeHistory();
+    const labels = ["", " \t ", "Fp1", "Fp1"];
+    h.channel_labels = [...labels];
+    h.values = [[1], [2], [3], [4]];
+    h.latest = [1, 2, 3, 4];
+    const panel = setup(h);
+    panel.update({ metadata: { channel_units: labels.map(() => "µV") } });
+
+    const names = [
+      ...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    ].map((input) =>
+      input.labels?.[0]?.textContent?.replace(/\s+/g, " ").trim(),
+    );
+    expect(names).toEqual([
+      "Channel 1 (µV)",
+      "Channel 2 (µV)",
+      "Channel 3: Fp1 (µV)",
+      "Channel 4: Fp1 (µV)",
+    ]);
+    expect(new Set(names).size).toBe(4);
+    const originalColors = charts[0].options.series.map(
+      (series) => series.stroke,
+    );
+    expect(
+      charts[0].options.series.slice(1).map((series) => series.label),
+    ).toEqual(labels);
+
+    checkbox("Channel 1").click();
+    flushSync();
+    checkbox("Channel 3: Fp1").click();
+    flushSync();
+    expect(get(channelVisibility)[panel.name]?.visibleIndices).toEqual([1, 3]);
+    expect(charts.at(-1)?.data[1]).toBe(h.values[1]);
+    expect(charts.at(-1)?.data[2]).toBe(h.values[3]);
+    expect(charts.at(-1)?.options.series[2].stroke).toBe(originalColors[4]);
+
+    checkbox("Channel 4: Fp1").click();
+    flushSync();
+    expect(get(channelVisibility)[panel.name]?.visibleIndices).toEqual([1]);
+    checkbox("Channel 3: Fp1").click();
+    flushSync();
+    expect(get(channelVisibility)[panel.name]?.visibleIndices).toEqual([1, 2]);
+    expect(charts.at(-1)?.data[1]).toBe(h.values[1]);
+    expect(charts.at(-1)?.data[2]).toBe(h.values[2]);
+    expect(charts.at(-1)?.options.series[2].stroke).toBe(originalColors[3]);
+    expect(checkbox("Channel 4: Fp1").checked).toBe(false);
+    expect(h.channel_labels).toEqual(labels);
+    expect(
+      [...document.querySelectorAll("dt")].map((item) => item.textContent),
+    ).toEqual(labels);
   });
 
   it("updates the actual shared store/chart and dims rather than removes hidden readings", () => {
@@ -258,6 +316,8 @@ describe("stream panel", () => {
       expect.stringContaining("old"),
     ]);
     expect(items[0].textContent).toContain("Beta");
+    expect(items[0].querySelector("span")?.textContent).toBe("Beta");
+    expect(checkbox("Channel 2: Beta").checked).toBe(true);
     expect(items[0].textContent).toContain("LSL timestamp: 12 s");
     expect(document.querySelector('[aria-label="Latest readings"]')).toBeNull();
     checkbox("Beta").click();

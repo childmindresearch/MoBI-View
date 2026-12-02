@@ -39,7 +39,12 @@
     const currentName = name;
     const currentHistory = history;
     untrack(() => {
-      channelVisibility.syncLayout(currentName, currentHistory.channel_labels);
+      // The token catches intermediate layouts missed while another stream is selected.
+      channelVisibility.syncLayout(
+        currentName,
+        currentHistory.channel_labels,
+        currentHistory.layoutGeneration,
+      );
     });
   });
 
@@ -116,7 +121,11 @@
                 class="size-3 shrink-0 rounded-sm"
                 style:background-color={reading.color}
               ></span>
-              <span>{reading.label}</span>
+              <span
+                >Channel {reading.channelIndex + 1}{reading.label.trim()
+                  ? `: ${reading.label}`
+                  : ""}</span
+              >
               {#if reading.unit}
                 <span class="text-muted-foreground">({reading.unit})</span>
               {/if}

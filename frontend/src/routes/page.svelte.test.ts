@@ -327,6 +327,64 @@ describe("selected-stream route", () => {
     expect(get(visibility.channelVisibility).EEG?.visibleIndices).toEqual([1]);
   });
 
+  it("resets a hidden stream after coalesced layout changes return to the original labels", () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrame = 0;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      const id = ++nextFrame;
+      frames.set(id, callback);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+    const publishFrame = () => {
+      expect(frames.size).toBe(1);
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach((callback) => callback(0));
+      runtime.flushSync();
+    };
+
+    const socket = MockWebSocket.instances[0];
+    receive(socket, batch("A"), batch("B"));
+    publishFrame();
+    click("A");
+    toggle("Alpha");
+    expect(get(visibility.channelVisibility).A?.visibleIndices).toEqual([1]);
+    click("B");
+    toggle("Beta");
+    const revisionBefore = get(streams.revision);
+    const bChart = charts.at(-1);
+
+    receive(socket, batch("A", { channel_labels: ["Intermediate", "Beta"] }));
+    receive(socket, batch("A", { samples: [[30, 40]], timestamps: [12] }));
+    expect(get(streams.revision)).toBe(revisionBefore);
+    expect(streams.streamHistory.get("A")?.channel_labels).toEqual([
+      "Alpha",
+      "Beta",
+    ]);
+    expect(get(visibility.channelVisibility).A?.visibleIndices).toEqual([1]);
+    publishFrame();
+    expect(get(streams.revision)).toBe(revisionBefore + 1);
+    expectSelected("B");
+    expect(charts.at(-1)).toBe(bChart);
+    expect(checkbox("Beta").checked).toBe(false);
+
+    click("A");
+    expectSelected("A");
+    expect(checkbox("Alpha").checked).toBe(true);
+    expect(checkbox("Beta").checked).toBe(true);
+    expect(get(visibility.channelVisibility).A?.visibleIndices).toEqual([0, 1]);
+    expect(get(visibility.channelVisibility).B?.visibleIndices).toEqual([0]);
+    expect(charts.at(-1)?.data).toEqual([[12], [30], [40]]);
+    expect(charts.at(-1)?.data[1]).toBe(
+      streams.streamHistory.get("A")?.values[0],
+    );
+    expect(charts.at(-1)?.data[2]).toBe(
+      streams.streamHistory.get("A")?.values[1],
+    );
+    expect(frames.size).toBe(0);
+  });
+
   it("shows a marker-only panel and preserves filtering after clear and reconnect", () => {
     const socket = MockWebSocket.instances[0];
     receive(

@@ -6,6 +6,7 @@ import { writable } from "svelte/store";
 
 import { parseServerMessage, type StreamData } from "$lib/protocol";
 import { classifyStream } from "$lib/stream-classification";
+import { createChannelVisibilityStore } from "$lib/stores/channel-visibility";
 import {
   createWebSocketStore,
   type ConnectionStatus,
@@ -232,6 +233,7 @@ describe("streamHistory", () => {
     expect(historyOf(streamHistory, "EEG")).toEqual({
       category: "numeric",
       channel_labels: ["a", "b"],
+      layoutGeneration: 1,
       timestamps: [10, 11, 12],
       values: [
         [1, 3, 5],
@@ -549,6 +551,7 @@ describe("streamHistory markers", () => {
     expect(history).toEqual({
       category: "marker",
       channel_labels: ["m0", "m1"],
+      layoutGeneration: 1,
       timestamps: [],
       values: [],
       latest: [2, "y"],
@@ -830,6 +833,34 @@ describe("streamHistory category transitions", () => {
     expect(history.timestamps).toEqual([]);
     expect(history.sampleCount).toBe(2);
   });
+
+  it("preserves layout generation and visibility through type and category changes", () => {
+    const connection = createFakeConnection();
+    const stores = createStreamStores(connection);
+    const visibility = createChannelVisibilityStore();
+    connection.emit(frame(rows(0, 1)));
+    const history = historyOf(stores.streamHistory, "EEG");
+    const generation = history.layoutGeneration;
+    expect(generation).toBeTypeOf("number");
+    visibility.syncLayout("EEG", history.channel_labels, generation);
+    visibility.toggle("EEG", 0);
+
+    for (const batch of [
+      { ...rows(1, 1), samples: [["go"]] },
+      { ...rows(2, 1), stream_type: "EEG" },
+      { ...rows(3, 0), stream_type: "Markers" },
+    ]) {
+      connection.emit(frame(batch));
+      expect(history.layoutGeneration).toBe(generation);
+      visibility.syncLayout(
+        "EEG",
+        history.channel_labels,
+        history.layoutGeneration,
+      );
+      expect(get(visibility).EEG?.visibleIndices).toEqual([]);
+    }
+    stores.stop();
+  });
 });
 
 describe("clearHistory", () => {
@@ -858,6 +889,7 @@ describe("clearHistory", () => {
     expect(historyOf(history, "EEG")).toEqual({
       category: "numeric",
       channel_labels: ["a"],
+      layoutGeneration: 1,
       timestamps: [],
       values: [[]],
       latest: [1],
@@ -867,6 +899,7 @@ describe("clearHistory", () => {
     expect(historyOf(history, "M")).toEqual({
       category: "marker",
       channel_labels: ["m0", "m1"],
+      layoutGeneration: 1,
       timestamps: [],
       values: [],
       latest: ["x", 1],
@@ -915,6 +948,7 @@ describe("clearHistory", () => {
     expect(historyOf(stores.streamHistory, "Trig")).toEqual({
       category: "marker",
       channel_labels: labels,
+      layoutGeneration: 1,
       timestamps: [],
       values: [],
       latest: [9, 10],
@@ -1099,6 +1133,11 @@ describe("seen streams", () => {
     const first = MockWebSocket.instances[0];
     first.open();
     first.emitMessage(frame(rows(0, 1), markerBatch([["go"]])));
+    const generation = historyOf(stores.streamHistory, "EEG").layoutGeneration;
+    expect(generation).toBeTypeOf("number");
+    const visibility = createChannelVisibilityStore();
+    visibility.syncLayout("EEG", ["a"], generation);
+    visibility.toggle("EEG", 0);
 
     first.emitClose();
     expect(get(connection)).toBe("closed");
@@ -1117,6 +1156,15 @@ describe("seen streams", () => {
     expect(historyOf(history, "EEG").sampleCount).toBe(2);
     expect(historyOf(history, "M").category).toBe("marker");
     expect(historyOf(history, "M").markers).toHaveLength(1);
+    stores.clearHistory();
+    second.emitMessage(frame(rows(2, 1)));
+    expect(historyOf(history, "EEG").layoutGeneration).toBe(generation);
+    visibility.syncLayout(
+      "EEG",
+      ["a"],
+      historyOf(history, "EEG").layoutGeneration,
+    );
+    expect(get(visibility).EEG?.visibleIndices).toEqual([]);
     stores.stop();
   });
 
@@ -1186,6 +1234,54 @@ function recordUpdates<T>(store: {
 describe("frame-coalesced publication", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("counts every unobserved layout change before one coalesced publication", () => {
+    const frames = installFakeFrames();
+    const connection = createFakeConnection();
+    const stores = createStreamStores(connection);
+    const visibility = createChannelVisibilityStore();
+    const original: StreamData = {
+      stream_name: "EEG",
+      samples: [],
+      timestamps: [],
+      channel_labels: ["a", "b"],
+    };
+    connection.emit(frame(original, rows(0, 1, "Gaze")));
+    frames.runFrame();
+    const history = historyOf(stores.streamHistory, "EEG");
+    const initialGeneration = history.layoutGeneration;
+    expect(initialGeneration).toBeTypeOf("number");
+    visibility.syncLayout("EEG", history.channel_labels, initialGeneration);
+    visibility.toggle("EEG", 1);
+    const revisions = recordUpdates(stores.revision);
+
+    // No panel/visibility observer runs between ingestion and publication.
+    connection.emit(frame({ ...original, channel_labels: ["b", "a"] }));
+    expect(history.layoutGeneration).toBe(Number(initialGeneration) + 1);
+    connection.emit(frame(original));
+    expect(history.layoutGeneration).toBe(Number(initialGeneration) + 2);
+    // Also cover multiple layouts in one wire frame, independent of channel count.
+    connection.emit(frame({ ...original, channel_labels: [] }, original));
+    expect(history.layoutGeneration).toBe(Number(initialGeneration) + 4);
+    expect(historyOf(stores.streamHistory, "Gaze").layoutGeneration).toBe(
+      initialGeneration,
+    );
+    expect(revisions).toEqual([]);
+    expect(frames.pending()).toBe(1);
+    expect(get(visibility).EEG?.visibleIndices).toEqual([0]);
+
+    frames.runFrame();
+    visibility.syncLayout(
+      "EEG",
+      history.channel_labels,
+      history.layoutGeneration,
+    );
+
+    expect(revisions).toEqual([2]);
+    expect(history.channel_labels).toEqual(original.channel_labels);
+    expect(get(visibility).EEG?.visibleIndices).toEqual([0, 1]);
+    stores.stop();
   });
 
   it("updates the map immediately and publishes once per frame", () => {

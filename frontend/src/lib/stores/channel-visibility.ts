@@ -5,6 +5,7 @@ import { readonly, writable, type Readable } from "svelte/store";
 /** Immutable selection for one ordered channel layout. */
 export interface StreamChannelVisibility {
   readonly channelLabels: readonly string[];
+  readonly layoutGeneration?: number;
   readonly visible: readonly boolean[];
   readonly visibleIndices: readonly number[];
 }
@@ -16,7 +17,11 @@ export type ChannelVisibilityState = Readonly<
 
 /** Readable selections with explicit layout and visibility updates. */
 export interface ChannelVisibilityStore extends Readable<ChannelVisibilityState> {
-  syncLayout: (streamName: string, channelLabels: readonly string[]) => void;
+  syncLayout: (
+    streamName: string,
+    channelLabels: readonly string[],
+    layoutGeneration?: number,
+  ) => void;
   setVisible: (
     streamName: string,
     channelIndex: number,
@@ -27,7 +32,7 @@ export interface ChannelVisibilityStore extends Readable<ChannelVisibilityState>
 }
 
 /**
- * Creates isolated selections; only a changed ordered layout resets a stream.
+ * Creates isolated selections; changed ordered labels or generations reset a stream.
  * @returns A readable store with synchronous UI update methods.
  */
 export function createChannelVisibilityStore(): ChannelVisibilityStore {
@@ -41,14 +46,17 @@ export function createChannelVisibilityStore(): ChannelVisibilityStore {
    * @param streamName - Stream whose selection changed.
    * @param channelLabels - Current ordered labels, copied before publication.
    * @param visible - Current selection, copied before publication.
+   * @param layoutGeneration - Ingestion token associated with this selection.
    */
   function publish(
     streamName: string,
     channelLabels: readonly string[],
     visible: readonly boolean[],
+    layoutGeneration?: number,
   ): void {
     const entry: StreamChannelVisibility = Object.freeze({
       channelLabels: Object.freeze([...channelLabels]),
+      ...(layoutGeneration === undefined ? {} : { layoutGeneration }),
       visible: Object.freeze([...visible]),
       visibleIndices: Object.freeze(
         visible.flatMap((shown, index) => (shown ? [index] : [])),
@@ -62,17 +70,22 @@ export function createChannelVisibilityStore(): ChannelVisibilityStore {
   }
 
   /**
-   * Registers a layout, preserving selection only for equal ordered labels.
+   * Registers a layout, preserving selection for equal labels and supplied tokens.
+   * Omitting the token retains label-only behavior and any saved equal-layout token.
    * @param streamName - Wire-protocol stream name.
    * @param channelLabels - Ordered labels; their length is the channel count.
+   * @param layoutGeneration - Optional ingestion token detecting missed layouts.
    */
   function syncLayout(
     streamName: string,
     channelLabels: readonly string[],
+    layoutGeneration?: number,
   ): void {
     const previous = current[streamName];
     if (
       previous !== undefined &&
+      (layoutGeneration === undefined ||
+        previous.layoutGeneration === layoutGeneration) &&
       previous.channelLabels.length === channelLabels.length &&
       previous.channelLabels.every((label, i) => label === channelLabels[i])
     ) {
@@ -82,6 +95,7 @@ export function createChannelVisibilityStore(): ChannelVisibilityStore {
       streamName,
       channelLabels,
       channelLabels.map(() => true),
+      layoutGeneration,
     );
   }
 
@@ -108,7 +122,12 @@ export function createChannelVisibilityStore(): ChannelVisibilityStore {
     }
     const next = [...previous.visible];
     next[channelIndex] = visible;
-    publish(streamName, previous.channelLabels, next);
+    publish(
+      streamName,
+      previous.channelLabels,
+      next,
+      previous.layoutGeneration,
+    );
   }
 
   /**
@@ -140,6 +159,7 @@ export function createChannelVisibilityStore(): ChannelVisibilityStore {
       streamName,
       previous.channelLabels,
       previous.visible.map(() => visible),
+      previous.layoutGeneration,
     );
   }
 
