@@ -64,6 +64,41 @@ def test_ws_handler_removes_client_on_exception(
     mock_broadcaster.remove_client.assert_called_once_with(mock_websocket)
 
 
+def test_ws_handler_sends_polled_stream_names_on_connect(
+    mock_websocket: AsyncMock,
+    mock_broadcaster: MagicMock,
+    mock_presenter: MagicMock,
+) -> None:
+    """Tests a new client first receives the names of streams already polled."""
+    eeg_inlet = MagicMock()
+    eeg_inlet.stream_name = "EEG"
+    marker_inlet = MagicMock()
+    marker_inlet.stream_name = "Markers"
+    mock_presenter.data_inlets = [eeg_inlet, marker_inlet]
+    mock_websocket.__aiter__.return_value = iter([])
+
+    asyncio.run(server.ws_handler(mock_websocket, mock_broadcaster, mock_presenter))
+
+    mock_broadcaster.add_client.assert_called_once_with(mock_websocket)
+    mock_websocket.send.assert_awaited_once()
+    sent = json.loads(mock_websocket.send.call_args[0][0])
+    assert sent == {"type": "discover_result", "streams": ["EEG", "Markers"]}
+
+
+def test_ws_handler_removes_client_when_first_send_fails(
+    mock_websocket: AsyncMock,
+    mock_broadcaster: MagicMock,
+    mock_presenter: MagicMock,
+) -> None:
+    """Tests a client that disconnects before the stream names arrive is removed."""
+    mock_websocket.send.side_effect = RuntimeError("connection closed")
+
+    with pytest.raises(RuntimeError, match="connection closed"):
+        asyncio.run(server.ws_handler(mock_websocket, mock_broadcaster, mock_presenter))
+
+    mock_broadcaster.remove_client.assert_called_once_with(mock_websocket)
+
+
 def test_ws_handler_dispatches_discover_command(
     mock_websocket: AsyncMock,
     mock_broadcaster: MagicMock,
@@ -191,6 +226,24 @@ def test_handle_discover_calls_discovery_and_sends_result(
     assert sent["streams"] == ["EEG"]
     assert fake_inlet in mock_presenter.data_inlets
     assert "found 1 new stream(s)" in caplog.text
+
+
+def test_handle_discover_deduplicates_against_a_copy_of_the_inlets(
+    mock_websocket: AsyncMock,
+    mock_presenter: MagicMock,
+) -> None:
+    """Tests discovery reads a snapshot, as polling may remove inlets meanwhile."""
+    existing_inlet = MagicMock()
+    mock_presenter.data_inlets = [existing_inlet]
+
+    with patch.object(
+        server.discovery, "discover_and_create_inlets", return_value=[]
+    ) as mock_discover:
+        asyncio.run(server._handle_discover(mock_websocket, mock_presenter))
+
+    existing_inlets = mock_discover.call_args.kwargs["existing_inlets"]
+    assert existing_inlets == [existing_inlet]
+    assert existing_inlets is not mock_presenter.data_inlets
 
 
 def test_handle_discover_with_no_new_streams(
