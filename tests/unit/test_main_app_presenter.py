@@ -19,6 +19,7 @@ def mock_inlet() -> MagicMock:
         "labels": ["Channel1", "Channel2"],
         "units": ["microvolts", "microvolts"],
     }
+    mock.nominal_srate = 250.0
     mock.pull_chunk.return_value = ([], [])
     return mock
 
@@ -45,6 +46,7 @@ def test_poll_data_success(mock_inlet: MagicMock) -> None:
             "timestamps": [10.0, 10.004],
             "channel_labels": ["Channel1", "Channel2"],
             "channel_units": ["microvolts", "microvolts"],
+            "nominal_srate": 250.0,
         }
     ]
 
@@ -64,13 +66,46 @@ def test_poll_data_no_samples(mock_inlet: MagicMock) -> None:
     assert len(results) == 0
 
 
-def test_poll_data_stream_lost(mock_inlet: MagicMock) -> None:
-    """Tests poll_data propagates StreamLostError."""
-    mock_inlet.pull_chunk.side_effect = exceptions.StreamLostError("Stream1")
-    presenter = main_app_presenter.MainAppPresenter(data_inlets=[mock_inlet])
+def test_poll_data_removes_lost_inlet_and_polls_the_rest(
+    mock_inlet: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Tests a lost stream's inlet is dropped while other inlets still emit."""
+    lost_inlet = MagicMock()
+    lost_inlet.stream_name = "Lost"
+    lost_inlet.pull_chunk.side_effect = exceptions.StreamLostError("Lost")
+    mock_inlet.pull_chunk.side_effect = [([[1.0, 2.0]], [10.0]), ([], [])]
+    presenter = main_app_presenter.MainAppPresenter([lost_inlet, mock_inlet])
 
-    with pytest.raises(exceptions.StreamLostError):
-        presenter.poll_data()
+    with caplog.at_level("INFO"):
+        first_results = presenter.poll_data()
+    second_results = presenter.poll_data()
+
+    assert [result["stream_name"] for result in first_results] == ["Stream1"]
+    assert second_results == []
+    assert presenter.data_inlets == [mock_inlet]
+    lost_inlet.pull_chunk.assert_called_once()
+    assert mock_inlet.pull_chunk.call_count == 2
+    assert "Stream 'Lost' was lost" in caplog.text
+
+
+def test_poll_data_keeps_inlets_added_while_polling(mock_inlet: MagicMock) -> None:
+    """Tests removing a lost inlet keeps inlets that discovery appends meanwhile."""
+    presenter = main_app_presenter.MainAppPresenter([])
+    added_inlet = MagicMock()
+    added_inlet.pull_chunk.return_value = ([], [])
+
+    def lose_stream_after_discovery() -> None:
+        presenter.data_inlets.append(added_inlet)
+        raise exceptions.StreamLostError("Stream1")
+
+    mock_inlet.pull_chunk.side_effect = lose_stream_after_discovery
+    presenter.data_inlets.append(mock_inlet)
+
+    results = presenter.poll_data()
+
+    assert results == []
+    assert presenter.data_inlets == [added_inlet]
+    added_inlet.pull_chunk.assert_not_called()
 
 
 def test_poll_data_invalid_channel_count(mock_inlet: MagicMock) -> None:
@@ -121,10 +156,11 @@ def test_on_data_updated(mock_inlet: MagicMock) -> None:
         "timestamps": [10.0, 10.004],
         "channel_labels": ["Channel1", "Channel2"],
         "channel_units": ["microvolts", "microvolts"],
+        "nominal_srate": 250.0,
     }
 
     result = presenter.on_data_updated(
-        "Stream1", "EEG", samples, timestamps, channel_labels, channel_units
+        "Stream1", "EEG", samples, timestamps, channel_labels, channel_units, 250.0
     )
 
     assert result == expected_plot_data
@@ -144,6 +180,7 @@ def test_on_data_updated_empty_sample(mock_inlet: MagicMock) -> None:
         "timestamps": [],
         "channel_labels": [],
         "channel_units": [],
+        "nominal_srate": 0.0,
     }
 
     result = presenter.on_data_updated(
@@ -159,12 +196,14 @@ def test_poll_data_multiple_inlets() -> None:
     mock_inlet1.stream_name = "Stream1"
     mock_inlet1.stream_type = "EEG"
     mock_inlet1.channel_info = {"labels": ["Ch1"], "units": ["microvolts"]}
+    mock_inlet1.nominal_srate = 500.0
     mock_inlet1.pull_chunk.return_value = ([[5.0]], [1.0])
 
     mock_inlet2 = MagicMock()
     mock_inlet2.stream_name = "Stream2"
     mock_inlet2.stream_type = "Gaze"
     mock_inlet2.channel_info = {"labels": ["Ch2"], "units": ["deg"]}
+    mock_inlet2.nominal_srate = 0.0
     mock_inlet2.pull_chunk.return_value = ([[10.0]], [2.0])
 
     presenter = main_app_presenter.MainAppPresenter(
@@ -179,6 +218,7 @@ def test_poll_data_multiple_inlets() -> None:
             "timestamps": [1.0],
             "channel_labels": ["Ch1"],
             "channel_units": ["microvolts"],
+            "nominal_srate": 500.0,
         },
         {
             "stream_name": "Stream2",
@@ -187,6 +227,7 @@ def test_poll_data_multiple_inlets() -> None:
             "timestamps": [2.0],
             "channel_labels": ["Ch2"],
             "channel_units": ["deg"],
+            "nominal_srate": 0.0,
         },
     ]
 
@@ -206,6 +247,7 @@ def test_poll_data_marker_samples(
     mock_inlet.stream_name = "AudioMarkerStream"
     mock_inlet.stream_type = "Markers"
     mock_inlet.channel_info = {"labels": ["Marker"], "units": ["label"]}
+    mock_inlet.nominal_srate = 0.0
     mock_inlet.pull_chunk.return_value = (samples, [1.0, 6.0])
     presenter = main_app_presenter.MainAppPresenter(data_inlets=[mock_inlet])
 
@@ -217,6 +259,7 @@ def test_poll_data_marker_samples(
             "timestamps": [1.0, 6.0],
             "channel_labels": ["Marker"],
             "channel_units": ["label"],
+            "nominal_srate": 0.0,
         }
     ]
 
@@ -247,6 +290,7 @@ def test_on_data_updated_preserves_custom_stream_type(mock_inlet: MagicMock) -> 
         "timestamps": [10.0],
         "channel_labels": ["A", "B"],
         "channel_units": ["count", "V"],
+        "nominal_srate": 0.0,
     }
 
     result = presenter.on_data_updated(

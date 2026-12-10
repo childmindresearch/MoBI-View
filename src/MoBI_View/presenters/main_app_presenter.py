@@ -1,8 +1,11 @@
 """Module providing the MainAppPresenter class for MoBI_View."""
 
+import logging
 from typing import Any, Dict, List, Sequence
 
 from MoBI_View.core import data_inlet, exceptions
+
+logger = logging.getLogger("MoBI-View.presenters.main_app_presenter")
 
 
 class MainAppPresenter:
@@ -12,7 +15,8 @@ class MainAppPresenter:
     consumption by external systems (e.g., web servers).
 
     Attributes:
-        data_inlets: A list of DataInlet instances for data acquisition.
+        data_inlets: A list of DataInlet instances for data acquisition. Polling
+            removes the inlet of a lost stream; discovery appends new inlets.
     """
 
     def __init__(
@@ -29,6 +33,9 @@ class MainAppPresenter:
     def poll_data(self) -> List[Dict[str, Any]]:
         """Polls each DataInlet for new data and returns plot data.
 
+        The inlet of a lost stream is removed, so it is no longer polled and
+        discovery can add the stream again if it reappears.
+
         Returns:
             List of plot data dictionaries, one per inlet that has new samples.
             Each dictionary contains samples, LSL timestamps, and stream metadata.
@@ -38,7 +45,6 @@ class MainAppPresenter:
             clocks on different computers may have different offsets.
 
         Raises:
-            StreamLostError: If connection to a data stream is lost or interrupted.
             InvalidChannelCountError: If the received data has an unexpected number
                 of channels.
             InvalidChannelFormatError: If the data format from the stream doesn't
@@ -47,7 +53,8 @@ class MainAppPresenter:
             Exception: For any other unexpected errors during data polling.
         """
         results = []
-        for inlet in self.data_inlets:
+        # A copy, because a lost inlet is removed from the list mid-poll.
+        for inlet in list(self.data_inlets):
             try:
                 samples, timestamps = inlet.pull_chunk()
                 if not samples:
@@ -59,10 +66,11 @@ class MainAppPresenter:
                     timestamps,
                     inlet.channel_info["labels"],
                     inlet.channel_info["units"],
+                    inlet.nominal_srate,
                 )
                 results.append(plot_data)
             except exceptions.StreamLostError:
-                raise
+                self._remove_lost_inlet(inlet)
             except exceptions.InvalidChannelCountError:
                 raise
             except exceptions.InvalidChannelFormatError:
@@ -70,6 +78,25 @@ class MainAppPresenter:
             except Exception:
                 raise
         return results
+
+    def _remove_lost_inlet(self, inlet: data_inlet.DataInlet) -> None:
+        """Stops polling an inlet whose stream source is gone.
+
+        Polling runs on the broadcaster's thread while the Discover command
+        appends inlets on the server's event loop thread. Removing the one inlet
+        with list.remove, rather than rebuilding the list, cannot discard an
+        inlet appended meanwhile. Once no reference remains, the inlet's pylsl
+        object is destroyed, which closes its connection.
+
+        Args:
+            inlet: The inlet whose pull reported its stream lost.
+        """
+        if inlet in self.data_inlets:
+            self.data_inlets.remove(inlet)
+        logger.info(
+            "Stream %r was lost; Discover adds it again if it reappears.",
+            inlet.stream_name,
+        )
 
     def on_data_updated(
         self,
@@ -79,12 +106,16 @@ class MainAppPresenter:
         timestamps: List[float],
         channel_labels: List[str],
         channel_units: List[str],
+        nominal_srate: float = 0.0,
     ) -> Dict[str, Any]:
         """Builds a self-describing record for the entire drained chunk.
 
-        Each record includes the stream name/type and channel labels/units
-        alongside samples and timestamps. This lets clients identify the stream
-        and interpret its columns without needing a separate metadata message.
+        Each record includes the stream name/type, channel labels/units, and
+        declared sampling rate alongside samples and timestamps. This lets
+        clients identify the stream and interpret its columns without needing a
+        separate metadata message. Many sources stamp a whole chunk of samples at
+        nearly the same instant, so clients need the declared rate to space
+        regular samples evenly for display.
 
         Args:
             stream_name: Identifier for the data source.
@@ -95,6 +126,8 @@ class MainAppPresenter:
                 clock (not Unix time), one timestamp per sample row.
             channel_labels: List of labels for each channel in the sample.
             channel_units: List of units for each channel in the sample.
+            nominal_srate: Declared sampling rate in Hz; 0.0 marks an irregular
+                stream.
 
         Returns:
             Dictionary containing the samples, timestamps, and stream metadata.
@@ -106,5 +139,6 @@ class MainAppPresenter:
             "timestamps": timestamps,
             "channel_labels": channel_labels,
             "channel_units": channel_units,
+            "nominal_srate": nominal_srate,
         }
         return plot_data

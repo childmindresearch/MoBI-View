@@ -41,6 +41,7 @@ def mock_lsl_info(
     info.name.return_value = "MockStreamName"
     info.type.return_value = "MockStreamType"
     info.source_id.return_value = "MockSourceID"
+    info.nominal_srate.return_value = 120.0
 
     return (
         info,
@@ -123,6 +124,71 @@ def test_initialization(
     assert data_inlet_instance.stream_name == expected_name
     assert data_inlet_instance.stream_type == expected_type
     assert data_inlet_instance.source_id == expected_source_id
+    assert data_inlet_instance.nominal_srate == 120.0
+
+
+def test_initialization_disables_lsl_recovery(
+    mocker: MockFixture,
+    mock_lsl_info: Tuple[MagicMock, int, int, List[str], List[str], List[str]],
+    mock_stream_inlet: Tuple[MagicMock, List[float]],
+) -> None:
+    """Tests the inlet is opened without LSL's automatic recovery.
+
+    A recovering inlet holds LSL discovery ports until it is destroyed, so a
+    lost stream must surface as StreamLostError instead.
+
+    Args:
+        mocker: Pytest-mock fixture.
+        mock_lsl_info: Fixture providing mock StreamInfo.
+        mock_stream_inlet: Fixture providing mock StreamInlet.
+    """
+    info, *_ = mock_lsl_info
+    inlet, _ = mock_stream_inlet
+    inlet.info.return_value = info
+    mock_stream = mocker.patch(
+        "MoBI_View.core.data_inlet.pylsl_inlet.StreamInlet", return_value=inlet
+    )
+
+    data_inlet.DataInlet(info)
+
+    mock_stream.assert_called_once_with(info, recover=False)
+
+
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [
+        (500.0, 500.0),
+        (0.0, 0.0),
+        (-1.0, 0.0),
+        (float("nan"), 0.0),
+        (float("inf"), 0.0),
+    ],
+)
+def test_initialization_normalizes_nominal_srate(
+    mocker: MockFixture,
+    mock_lsl_info: Tuple[MagicMock, int, int, List[str], List[str], List[str]],
+    mock_stream_inlet: Tuple[MagicMock, List[float]],
+    declared: float,
+    expected: float,
+) -> None:
+    """Tests irregular and invalid declared rates are reported as 0.0.
+
+    Args:
+        mocker: Pytest-mock fixture.
+        mock_lsl_info: Fixture providing mock StreamInfo.
+        mock_stream_inlet: Fixture providing mock StreamInlet.
+        declared: The rate the stream declares.
+        expected: The rate the inlet reports.
+    """
+    info, *_ = mock_lsl_info
+    info.nominal_srate.return_value = declared
+    inlet, _ = mock_stream_inlet
+    inlet.info.return_value = info
+    mocker.patch(
+        "MoBI_View.core.data_inlet.pylsl_inlet.StreamInlet", return_value=inlet
+    )
+
+    assert data_inlet.DataInlet(info).nominal_srate == expected
 
 
 def test_get_channel_information(
