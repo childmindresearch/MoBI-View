@@ -28,6 +28,7 @@ def mock_inlet() -> MagicMock:
     mock.stream_name = "EEG"
     mock.stream_type = "EEG"
     mock.channel_info = {"labels": ["Fp1"], "units": ["microvolts"]}
+    mock.nominal_srate = 250.0
     mock.pull_chunk.return_value = ([], [])
     return mock
 
@@ -287,6 +288,7 @@ def test_format_frame_preserves_presenter_batches(
     marker_inlet.stream_name = "AudioMarkerStream"
     marker_inlet.stream_type = "Markers"
     marker_inlet.channel_info = {"labels": ["Marker"], "units": ["label"]}
+    marker_inlet.nominal_srate = 0.0
     marker_inlet.pull_chunk.return_value = (
         [["experiment start"], ["recording start"]],
         [10.0, 10.1],
@@ -301,6 +303,7 @@ def test_format_frame_preserves_presenter_batches(
                 "timestamps": [10.0, 10.004],
                 "channel_labels": ["Fp1"],
                 "channel_units": ["microvolts"],
+                "nominal_srate": 250.0,
             },
             {
                 "stream_name": "AudioMarkerStream",
@@ -309,6 +312,7 @@ def test_format_frame_preserves_presenter_batches(
                 "timestamps": [10.0, 10.1],
                 "channel_labels": ["Marker"],
                 "channel_units": ["label"],
+                "nominal_srate": 0.0,
             },
         ]
     }
@@ -378,6 +382,7 @@ def test_run_broadcasts_when_data_available(
             "timestamps": [10.0, 10.004],
             "channel_labels": ["Fp1"],
             "channel_units": ["microvolts"],
+            "nominal_srate": 250.0,
         }
     ]
     expected_frame = {"streams": streams_data}

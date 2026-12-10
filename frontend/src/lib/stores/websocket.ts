@@ -5,13 +5,16 @@
  * disconnect, reconnect, and send the discovery command. After an unexpected
  * close or error the store retries the same URL every `RETRY_DELAY_MS` until
  * `disconnect` is called; `reconnect` skips the wait and connects immediately.
+ * `discovering` is true from a sent discovery command until a discovery result
+ * arrives or the socket is released.
  */
 
-import { writable, type Readable } from "svelte/store";
+import { readonly, writable, type Readable } from "svelte/store";
 
 import {
   DEFAULT_WS_URL,
   discoverCommand,
+  isDiscoverResult,
   parseServerMessage,
   type ServerMessage,
 } from "$lib/protocol";
@@ -37,6 +40,8 @@ export interface WebSocketStore extends Readable<ConnectionStatus> {
   reconnect: (url?: string) => void;
   sendDiscover: () => boolean;
   onMessage: (handler: MessageHandler) => () => void;
+  /** Whether a sent discovery command still awaits its result. */
+  discovering: Readable<boolean>;
 }
 
 /**
@@ -66,6 +71,7 @@ function resolveDefaultUrl(): string {
  */
 export function createWebSocketStore(defaultUrl?: string): WebSocketStore {
   const { subscribe, set } = writable<ConnectionStatus>("idle");
+  const discovering = writable(false);
 
   let socket: WebSocket | null = null;
   let currentUrl: string | null = defaultUrl ?? null;
@@ -93,13 +99,17 @@ export function createWebSocketStore(defaultUrl?: string): WebSocketStore {
     target.close();
   }
 
-  /** Releases the active socket, if any, and clears the shared reference. */
+  /**
+   * Releases the active socket, if any, and clears the shared reference. A
+   * discovery sent on it can no longer be answered, so it stops pending.
+   */
   function teardownSocket(): void {
     if (socket === null) {
       return;
     }
     releaseSocket(socket);
     socket = null;
+    discovering.set(false);
   }
 
   /**
@@ -154,9 +164,13 @@ export function createWebSocketStore(defaultUrl?: string): WebSocketStore {
         return;
       }
       const message = parseServerMessage(String(event.data));
-      if (message !== null) {
-        handlers.forEach((handler) => handler(message));
+      if (message === null) {
+        return;
       }
+      if (isDiscoverResult(message)) {
+        discovering.set(false);
+      }
+      handlers.forEach((handler) => handler(message));
     };
   }
 
@@ -178,14 +192,26 @@ export function createWebSocketStore(defaultUrl?: string): WebSocketStore {
     connect(url);
   }
 
+  /**
+   * Sends the discovery command on an open socket and marks it pending.
+   *
+   * @returns Whether the command was sent.
+   */
   function sendDiscover(): boolean {
     if (socket === null || socket.readyState !== WebSocket.OPEN) {
       return false;
     }
     socket.send(JSON.stringify(discoverCommand()));
+    discovering.set(true);
     return true;
   }
 
+  /**
+   * Registers a handler for every decoded message from the active socket.
+   *
+   * @param handler - Called with each message, in arrival order.
+   * @returns A function that removes the handler.
+   */
   function onMessage(handler: MessageHandler): () => void {
     handlers.add(handler);
     return () => {
@@ -193,7 +219,15 @@ export function createWebSocketStore(defaultUrl?: string): WebSocketStore {
     };
   }
 
-  return { subscribe, connect, disconnect, reconnect, sendDiscover, onMessage };
+  return {
+    subscribe,
+    connect,
+    disconnect,
+    reconnect,
+    sendDiscover,
+    onMessage,
+    discovering: readonly(discovering),
+  };
 }
 
 /** Shared application-wide WebSocket connection store. */

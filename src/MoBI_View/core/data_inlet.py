@@ -30,6 +30,8 @@ class DataInlet:
         channel_info: Information about channels, including labels, types, and units.
         channel_count: The number of channels in the LSL stream.
         channel_format: The format (data type) of the channel data.
+        nominal_srate: The declared sampling rate in Hz, or 0.0 for irregular
+            streams (LSL's IRREGULAR_RATE) and invalid declarations.
         buffers: Sample buffer initialized to empty strings for channel format 3
             (LSL string channels), or zeros for supported numeric formats.
         timestamps: Buffer of LSL timestamps aligned with `buffers`.
@@ -42,6 +44,13 @@ class DataInlet:
         Sets up the LSL stream inlet, extracts channel information, and validates
         the channel count and format before initializing the sample buffers.
 
+        LSL's automatic recovery is disabled. A recovering inlet searches for its
+        lost source until it is destroyed, holding ports in LSL's small discovery
+        port range. A few sources that stop for good, or come back under new
+        source IDs, can fill that range, and unicast discovery then misses new
+        outlets bound outside it. A lost source raises StreamLostError from
+        pull_chunk instead, and discovery adds the stream again if it reappears.
+
         Args:
             partial_info: The partial StreamInfo from resolve_streams().
             Per pylsl, inlet.info() must be called to get the full metadata.
@@ -50,7 +59,7 @@ class DataInlet:
             InvalidChannelCountError: If the stream has no channels.
             InvalidChannelFormatError: If the sample data type is invalid.
         """
-        self.inlet = pylsl_inlet.StreamInlet(partial_info)
+        self.inlet = pylsl_inlet.StreamInlet(partial_info, recover=False)
         info: pylsl_info.StreamInfo = self.inlet.info()
 
         self.stream_name: str = info.name()
@@ -59,6 +68,10 @@ class DataInlet:
         self.channel_info: Dict[str, List[str]] = self.get_channel_information(info)
         self.channel_count: int = info.channel_count()
         self.channel_format: int = info.channel_format()
+        nominal_srate = float(info.nominal_srate())
+        self.nominal_srate: float = (
+            nominal_srate if math.isfinite(nominal_srate) and nominal_srate > 0 else 0.0
+        )
 
         if self.channel_count <= 0:
             raise exceptions.InvalidChannelCountError(
@@ -144,7 +157,8 @@ class DataInlet:
             correction is applied here.
 
         Raises:
-            StreamLostError: If the stream source has been lost.
+            StreamLostError: If the stream source has been lost. The inlet does
+                not recover, so it should be discarded.
             ValueError: If a timestamp is non-finite, duplicated, or decreasing.
         """
         samples: List[List[SampleValue]] = []

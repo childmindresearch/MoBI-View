@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 
 import { DEFAULT_WS_URL } from "$lib/protocol";
-import { createWebSocketStore, RETRY_DELAY_MS } from "$lib/stores/websocket";
+import {
+  createWebSocketStore,
+  RETRY_DELAY_MS,
+  type WebSocketStore,
+} from "$lib/stores/websocket";
 
 /** Minimal controllable WebSocket double for exercising the store. */
 class MockWebSocket {
@@ -183,6 +187,43 @@ describe("sendDiscover", () => {
 
     expect(ok).toBe(false);
     expect(MockWebSocket.instances[0].sent).toEqual([]);
+    expect(get(store.discovering)).toBe(false);
+  });
+});
+
+describe("discovering", () => {
+  it("is pending from a sent command until its result arrives", () => {
+    const store = createWebSocketStore();
+
+    store.connect();
+    MockWebSocket.instances[0].open();
+    expect(get(store.discovering)).toBe(false);
+    store.sendDiscover();
+    expect(get(store.discovering)).toBe(true);
+    // Data frames keep arriving while discovery runs.
+    MockWebSocket.instances[0].emitMessage(JSON.stringify({ streams: [] }));
+    expect(get(store.discovering)).toBe(true);
+    MockWebSocket.instances[0].emitMessage(
+      JSON.stringify({ type: "discover_result", streams: ["EEG"] }),
+    );
+
+    expect(get(store.discovering)).toBe(false);
+  });
+
+  it.each<[string, (store: WebSocketStore) => void]>([
+    ["the socket closes", () => MockWebSocket.instances[0].emitClose()],
+    ["the socket errors", () => MockWebSocket.instances[0].emitError()],
+    ["disconnect is called", (store) => store.disconnect()],
+    ["reconnect is called", (store) => store.reconnect()],
+  ])("stops pending when %s", (_case, release) => {
+    const store = createWebSocketStore();
+
+    store.connect();
+    MockWebSocket.instances[0].open();
+    store.sendDiscover();
+    release(store);
+
+    expect(get(store.discovering)).toBe(false);
   });
 });
 

@@ -22,6 +22,7 @@ const numericStream: StreamData = {
   channel_labels: ["a", "b"],
   stream_type: "EEG",
   channel_units: ["uV", "uV"],
+  nominal_srate: 250,
 };
 
 const markerStream: StreamData = {
@@ -40,7 +41,6 @@ const invalidStreamEntries = [
   { ...numericStream, samples: undefined },
   { ...numericStream, samples: {} },
   { ...numericStream, samples: [1, 2] },
-  { ...numericStream, samples: [[null, 2]] },
   { ...numericStream, samples: [[true, 2]] },
   { ...numericStream, samples: [[1], [3, 4]] },
   {
@@ -63,6 +63,9 @@ const invalidStreamEntries = [
   { ...numericStream, channel_units: ["uV", 42] },
   { ...numericStream, channel_units: ["uV"] },
   { ...numericStream, channel_units: ["uV", "uV", "uV"] },
+  { ...numericStream, nominal_srate: -1 },
+  { ...numericStream, nominal_srate: "250" },
+  { ...numericStream, nominal_srate: null },
 ];
 
 beforeEach(() => {
@@ -158,6 +161,42 @@ describe("parseServerMessage", () => {
     },
   );
 
+  it("decodes null sample values (missing data) as NaN and keeps the stream", () => {
+    const raw = JSON.stringify({
+      streams: [
+        {
+          ...numericStream,
+          samples: [
+            [null, 2],
+            [3, null],
+          ],
+        },
+        markerStream,
+      ],
+    });
+
+    expect(parseServerMessage(raw)).toEqual({
+      streams: [
+        {
+          ...numericStream,
+          samples: [
+            [NaN, 2],
+            [3, NaN],
+          ],
+        },
+        markerStream,
+      ],
+    });
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  it("accepts LSL's irregular rate of zero", () => {
+    const frame = { streams: [{ ...numericStream, nominal_srate: 0 }] };
+
+    expect(parseServerMessage(JSON.stringify(frame))).toEqual(frame);
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
   it.each(invalidStreamEntries)(
     "drops an invalid entry without discarding valid streams (%j)",
     (entry) => {
@@ -230,24 +269,94 @@ describe("parseServerMessage", () => {
   );
 
   it.each(["NaN", "Infinity", "-Infinity"])(
-    "rejects the entire payload containing the invalid JSON token %s",
+    "reads Python's non-standard %s token as a missing sample value",
     (token) => {
-      const invalid = `{
-        "stream_name": "Invalid",
-        "samples": [[${token}]],
-        "timestamps": [10],
-        "channel_labels": ["a"]
+      const gaze = `{
+        "stream_name": "Gaze",
+        "samples": [[${token}, 2], [3, -4]],
+        "timestamps": [10, 11],
+        "channel_labels": ["x", "y"]
       }`;
       const raw = `{
-        "streams": [${invalid}, ${JSON.stringify(numericStream)}]
+        "streams": [${gaze}, ${JSON.stringify(numericStream)}]
       }`;
 
-      expect(parseServerMessage(raw)).toBeNull();
-      expect(console.warn).toHaveBeenCalledExactlyOnceWith(
-        "Received invalid WebSocket JSON",
-      );
+      expect(parseServerMessage(raw)).toEqual({
+        streams: [
+          {
+            stream_name: "Gaze",
+            samples: [
+              [NaN, 2],
+              [3, -4],
+            ],
+            timestamps: [10, 11],
+            channel_labels: ["x", "y"],
+          },
+          numericStream,
+        ],
+      });
+      expect(console.warn).not.toHaveBeenCalled();
     },
   );
+
+  it("drops a stream whose timestamp or rate is NaN, keeping siblings", () => {
+    const badTime = `{
+      "stream_name": "BadTime",
+      "samples": [[1]],
+      "timestamps": [NaN],
+      "channel_labels": ["a"]
+    }`;
+    const badRate = `{
+      "stream_name": "BadRate",
+      "samples": [[1]],
+      "timestamps": [10],
+      "channel_labels": ["a"],
+      "nominal_srate": NaN
+    }`;
+    const raw = `{
+      "streams": [${badTime}, ${badRate}, ${JSON.stringify(markerStream)}]
+    }`;
+
+    expect(parseServerMessage(raw)).toEqual({ streams: [markerStream] });
+    expect(console.warn).toHaveBeenCalledExactlyOnceWith(
+      "Dropped invalid stream entries from WebSocket data frame",
+      2,
+    );
+  });
+
+  it("keeps token spellings inside strings, including after escaped quotes", () => {
+    // A raw template keeps JSON's escapes: \" inside a string, then \\ that
+    // ends one just before its closing quote.
+    const raw = String.raw`{
+      "streams": [{
+        "stream_name": "Say \"NaN\"",
+        "samples": [["NaN"], ["-Infinity \\"], [NaN]],
+        "timestamps": [1, 2, 3],
+        "channel_labels": ["Infinity"]
+      }]
+    }`;
+
+    expect(parseServerMessage(raw)).toEqual({
+      streams: [
+        {
+          stream_name: 'Say "NaN"',
+          samples: [["NaN"], ["-Infinity \\"], [NaN]],
+          timestamps: [1, 2, 3],
+          channel_labels: ["Infinity"],
+        },
+      ],
+    });
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  it("still rejects a payload that is invalid for other reasons", () => {
+    expect(parseServerMessage('{"streams": [NaN,]}')).toBeNull();
+    expect(parseServerMessage('{"streams": [Nonsense]}')).toBeNull();
+    expect(console.warn).toHaveBeenCalledTimes(2);
+    expect(console.warn).toHaveBeenCalledWith(
+      "Received invalid WebSocket JSON",
+    );
+  });
 });
 
 describe("isDiscoverResult", () => {

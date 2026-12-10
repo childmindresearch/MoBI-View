@@ -14,8 +14,10 @@ import {
   type WebSocketStore,
 } from "$lib/stores/websocket";
 import {
+  EEG_HIGH_PASS_HZ,
   MAX_MARKERS,
   MAX_POINTS,
+  WINDOW_SECONDS,
   createStreamStores,
   type StreamHistories,
   type StreamHistory,
@@ -51,6 +53,7 @@ function createFakeConnection(): WebSocketStore & {
     disconnect: () => {},
     reconnect: () => {},
     sendDiscover: () => true,
+    discovering: writable(false),
     onMessage: (nextHandler: MessageHandler) => {
       handler = nextHandler;
       return () => {
@@ -149,34 +152,77 @@ describe("streamSamples", () => {
   });
 });
 
-describe("discoveredStreams", () => {
+/**
+ * Serializes a discovery result naming the given streams.
+ *
+ * @param streams - Names the server announces.
+ * @returns The JSON message text.
+ */
+function discovered(...streams: string[]): string {
+  return JSON.stringify({ type: "discover_result", streams });
+}
+
+describe("inactiveStreams", () => {
   it("starts empty", () => {
     const connection = createFakeConnection();
-    const { discoveredStreams } = createStreamStores(connection);
+    const { inactiveStreams } = createStreamStores(connection);
 
-    expect(get(discoveredStreams)).toEqual([]);
+    expect(get(inactiveStreams)).toEqual([]);
   });
 
-  it("records the names from a discover_result message", () => {
+  it("lists announced streams without data in code-unit order", () => {
     const connection = createFakeConnection();
-    const { discoveredStreams } = createStreamStores(connection);
+    const { inactiveStreams } = createStreamStores(connection);
 
-    connection.emit(
-      JSON.stringify({ type: "discover_result", streams: ["EEG", "Gaze"] }),
-    );
+    connection.emit(discovered("Gaze", "EEG", "eye", "Z"));
 
-    expect(get(discoveredStreams)).toEqual(["EEG", "Gaze"]);
+    expect(get(inactiveStreams)).toEqual(["EEG", "Gaze", "Z", "eye"]);
   });
 
-  it("does not populate samples from a discover_result", () => {
+  it("moves a stream to the active ones with its first batch", () => {
     const connection = createFakeConnection();
-    const { streamSamples } = createStreamStores(connection);
+    const { inactiveStreams, orderedStreams } = createStreamStores(connection);
+    connection.emit(discovered("EEG", "Gaze"));
 
-    connection.emit(
-      JSON.stringify({ type: "discover_result", streams: ["EEG"] }),
-    );
+    connection.emit(JSON.stringify({ streams: [rows(0, 1)] }));
+
+    expect(get(inactiveStreams)).toEqual(["Gaze"]);
+    expect(get(orderedStreams).map((stream) => stream.stream_name)).toEqual([
+      "EEG",
+    ]);
+  });
+
+  it("never lists a stream that already sent data", () => {
+    const connection = createFakeConnection();
+    const { inactiveStreams } = createStreamStores(connection);
+    connection.emit(JSON.stringify({ streams: [rows(0, 1)] }));
+
+    connection.emit(discovered("EEG", "Gaze"));
+
+    expect(get(inactiveStreams)).toEqual(["Gaze"]);
+  });
+
+  it("accumulates names across results, such as each connection's list", () => {
+    const connection = createFakeConnection();
+    const { inactiveStreams } = createStreamStores(connection);
+
+    connection.emit(discovered("B"));
+    connection.emit(discovered("A", "B"));
+    connection.emit(discovered());
+
+    expect(get(inactiveStreams)).toEqual(["A", "B"]);
+  });
+
+  it("does not populate samples, history, or ordering", () => {
+    const connection = createFakeConnection();
+    const { streamSamples, streamHistory, orderedStreams } =
+      createStreamStores(connection);
+
+    connection.emit(discovered("EEG"));
 
     expect(get(streamSamples)).toEqual({});
+    expect(streamHistory.size).toBe(0);
+    expect(get(orderedStreams)).toEqual([]);
   });
 });
 
@@ -304,51 +350,70 @@ describe("streamHistory", () => {
     expect(historyOf(history, "G").sampleCount).toBe(1);
   });
 
-  it("does not trim at exactly MAX_POINTS rows", () => {
+  it("keeps the newest WINDOW_SECONDS of rows and the row before them", () => {
     const connection = createFakeConnection();
     const { streamHistory } = createStreamStores(connection);
+    expect(WINDOW_SECONDS).toBe(10);
 
-    connection.emit(JSON.stringify({ streams: [rows(0, MAX_POINTS)] }));
+    // rows() stamps one row per second. Rows 1-11 fill the window ending at
+    // 11; row 0 is kept so the trace reaches the window's left edge.
+    connection.emit(JSON.stringify({ streams: [rows(0, 12)] }));
+    let history = historyOf(streamHistory, "EEG");
+    expect(history.timestamps).toEqual(Array.from({ length: 12 }, (_, i) => i));
 
-    const history = historyOf(streamHistory, "EEG");
-    expect(MAX_POINTS).toBe(1250);
-    expect(history.timestamps).toHaveLength(MAX_POINTS);
-    expect(history.timestamps[0]).toBe(0);
+    connection.emit(JSON.stringify({ streams: [rows(12, 1)] }));
+    history = historyOf(streamHistory, "EEG");
+    expect(history.timestamps).toHaveLength(12);
+    expect(history.timestamps[0]).toBe(1);
+
+    // After a pause, only the newest row before the window survives.
+    connection.emit(JSON.stringify({ streams: [rows(100, 2)] }));
+    history = historyOf(streamHistory, "EEG");
+    expect(history.timestamps).toEqual([12, 100, 101]);
+    expect(history.values[0]).toEqual([12, 100, 101]);
+    expect(history.sampleCount).toBe(15);
   });
 
-  it("retains exactly the newest rows on overflow and oversized batches", () => {
+  it("caps a stream fast enough to fill the window at MAX_POINTS rows", () => {
     const connection = createFakeConnection();
     const { streamHistory } = createStreamStores(connection);
+    // At 10 kHz, MAX_POINTS rows span 2 s, well inside the window.
+    const fast = (start: number, count: number) => ({
+      ...rows(start, count),
+      timestamps: Array.from({ length: count }, (_, i) => (start + i) / 10_000),
+    });
 
-    connection.emit(JSON.stringify({ streams: [rows(0, 1000)] }));
-    connection.emit(JSON.stringify({ streams: [rows(1000, 300)] }));
+    connection.emit(JSON.stringify({ streams: [fast(0, MAX_POINTS - 10)] }));
+    connection.emit(JSON.stringify({ streams: [fast(MAX_POINTS - 10, 60)] }));
     let history = historyOf(streamHistory, "EEG");
     expect(history.timestamps).toHaveLength(MAX_POINTS);
-    expect(history.timestamps[0]).toBe(50);
     expect(history.values[0][0]).toBe(50);
-    expect(history.values[0].at(-1)).toBe(1299);
+    expect(history.values[0].at(-1)).toBe(MAX_POINTS + 49);
 
-    connection.emit(JSON.stringify({ streams: [rows(1300, 2000)] }));
+    // An oversized batch keeps only its own newest rows.
+    connection.emit(
+      JSON.stringify({ streams: [fast(MAX_POINTS + 50, MAX_POINTS + 100)] }),
+    );
     history = historyOf(streamHistory, "EEG");
     expect(history.timestamps).toHaveLength(MAX_POINTS);
-    expect(history.timestamps[0]).toBe(2050);
-    expect(history.values[0]).toEqual(history.timestamps);
-    expect(history.sampleCount).toBe(3300);
+    expect(history.values[0][0]).toBe(MAX_POINTS + 150);
+    expect(history.values[0].at(-1)).toBe(2 * MAX_POINTS + 149);
+    expect(history.sampleCount).toBe(2 * MAX_POINTS + 150);
   });
 
   it("trims each array at most once per batch", () => {
     const connection = createFakeConnection();
     const { streamHistory } = createStreamStores(connection);
-    connection.emit(JSON.stringify({ streams: [rows(0, MAX_POINTS)] }));
+    connection.emit(JSON.stringify({ streams: [rows(0, 12)] }));
     const splice = vi.spyOn(Array.prototype, "splice");
 
-    connection.emit(JSON.stringify({ streams: [rows(MAX_POINTS, 100)] }));
+    connection.emit(JSON.stringify({ streams: [rows(12, 5)] }));
     const calls = splice.mock.calls.length;
     splice.mockRestore();
 
     // timestamps and one column.
     expect(calls).toBe(2);
-    expect(historyOf(streamHistory, "EEG").timestamps[0]).toBe(100);
+    expect(historyOf(streamHistory, "EEG").timestamps[0]).toBe(5);
   });
 
   it("stores non-finite numbers as NaN without mutating inputs", () => {
@@ -371,6 +436,34 @@ describe("streamHistory", () => {
       [Infinity, 1],
       [-Infinity, 2],
     ]);
+  });
+
+  it("records the declared rate of the latest batch that carries one", () => {
+    const connection = createFakeConnection();
+    const { streamHistory } = createStreamStores(connection);
+    const emit = (rate?: number) =>
+      connection.emit(
+        JSON.stringify({
+          streams: [
+            {
+              stream_name: "EEG",
+              samples: [[1]],
+              timestamps: [streamHistory.get("EEG")?.timestamps.length ?? 0],
+              channel_labels: ["Fz"],
+              ...(rate === undefined ? {} : { nominal_srate: rate }),
+            },
+          ],
+        }),
+      );
+
+    emit();
+    expect(historyOf(streamHistory, "EEG").nominalSrate).toBeUndefined();
+    emit(300);
+    expect(historyOf(streamHistory, "EEG").nominalSrate).toBe(300);
+    emit();
+    expect(historyOf(streamHistory, "EEG").nominalSrate).toBe(300);
+    emit(0);
+    expect(historyOf(streamHistory, "EEG").nominalSrate).toBe(0);
   });
 
   it("appends timestamps for zero-channel rows", () => {
@@ -430,6 +523,28 @@ describe("streamHistory", () => {
     expect(history.sampleCount).toBe(4);
   });
 
+  it("starts a numeric stream afresh when its timestamps restart earlier", () => {
+    const connection = createFakeConnection();
+    const { streamHistory } = createStreamStores(connection);
+
+    connection.emit(JSON.stringify({ streams: [rows(100, 3)] }));
+    connection.emit(JSON.stringify({ streams: [rows(50, 2)] }));
+    let history = historyOf(streamHistory, "EEG");
+    expect(history.timestamps).toEqual([50, 51]);
+    expect(history.values).toEqual([[50, 51]]);
+    expect(history.latest).toEqual([51]);
+    expect(history.sampleCount).toBe(5);
+    expect(history.layoutGeneration).toBe(1);
+
+    // A batch starting on the newest timestamp cannot extend the timeline.
+    connection.emit(JSON.stringify({ streams: [rows(51, 2)] }));
+    history = historyOf(streamHistory, "EEG");
+    expect(history.timestamps).toEqual([51, 52]);
+
+    connection.emit(JSON.stringify({ streams: [rows(53, 1)] }));
+    expect(historyOf(streamHistory, "EEG").timestamps).toEqual([51, 52, 53]);
+  });
+
   it("keeps latest and history for an empty batch", () => {
     const connection = createFakeConnection();
     const { streamHistory, streamSamples } = createStreamStores(connection);
@@ -466,9 +581,7 @@ describe("streamHistory", () => {
     const connection = createFakeConnection();
     const { streamHistory } = createStreamStores(connection);
 
-    connection.emit(
-      JSON.stringify({ type: "discover_result", streams: ["EEG"] }),
-    );
+    connection.emit(discovered("EEG"));
 
     expect(streamHistory.size).toBe(0);
   });
@@ -863,19 +976,162 @@ describe("streamHistory category transitions", () => {
   });
 });
 
+describe("streamHistory EEG high-pass", () => {
+  const TIME_CONSTANT = 1 / (2 * Math.PI * EEG_HIGH_PASS_HZ);
+
+  /**
+   * Feeds EEG-typed batches through a fake connection.
+   *
+   * @param rate - Declared rate; rows are stamped at that rate by default.
+   * @returns The stores and an `emit` that returns the EEG history.
+   */
+  function eegFeed(rate: number) {
+    const connection = createFakeConnection();
+    const stores = createStreamStores(connection);
+    let row = 0;
+    const emit = (
+      samples: (number | string | null)[][],
+      {
+        timestamps = samples.map(() => row++ / (rate || 1)),
+        labels = ["Fz", "Cz"],
+      }: { timestamps?: number[]; labels?: string[] } = {},
+    ) => {
+      connection.emit(
+        JSON.stringify({
+          streams: [
+            {
+              stream_name: "EEG",
+              stream_type: "EEG",
+              channel_labels: labels,
+              samples,
+              timestamps,
+              nominal_srate: rate,
+            },
+          ],
+        }),
+      );
+      return historyOf(stores.streamHistory, "EEG");
+    };
+    return { stores, emit };
+  }
+
+  it("removes offsets from the first value and never revises a value", () => {
+    const { emit } = eegFeed(100);
+    const keep = Math.exp(-0.01 / TIME_CONSTANT);
+    let h = emit([
+      [1000, -50],
+      [1000, -50],
+      [1010, -50],
+    ]);
+    expect(h.highPassed).toEqual([
+      [0, 0, keep * 10],
+      [0, 0, 0],
+    ]);
+    const drawn = h.highPassed!.map((column) => [...column]);
+
+    h = emit([
+      [1010, -50],
+      [1010, -50],
+    ]);
+    expect(h.highPassed!.map((column) => column.slice(0, 3))).toEqual(drawn);
+    // After a step the output decays by the same factor every row.
+    expect(h.highPassed![0][3]).toBeCloseTo(10 * keep ** 2, 12);
+    expect(h.highPassed![0][4]).toBeCloseTo(10 * keep ** 3, 12);
+    expect(h.values[0]).toEqual([1000, 1000, 1010, 1010, 1010]);
+  });
+
+  it("keeps missing values NaN without disturbing the filter", () => {
+    const { emit } = eegFeed(100);
+    const keep = Math.exp(-0.01 / TIME_CONSTANT);
+    const h = emit([
+      [5, 1],
+      [null, 1],
+      [15, 1],
+    ]);
+    expect(h.highPassed).toEqual([
+      [0, NaN, keep * 10],
+      [0, 0, 0],
+    ]);
+  });
+
+  it("restarts the filter with the rows when timestamps restart earlier", () => {
+    const { emit } = eegFeed(100);
+    const keep = Math.exp(-0.01 / TIME_CONSTANT);
+    emit(
+      [
+        [5, 1],
+        [15, 1],
+      ],
+      { timestamps: [100, 100.01] },
+    );
+    const h = emit(
+      [
+        [1000, -50],
+        [1010, -50],
+      ],
+      { timestamps: [50, 50.01] },
+    );
+    expect(h.timestamps).toEqual([50, 50.01]);
+    expect(h.highPassed).toEqual([
+      [0, keep * 10],
+      [0, 0],
+    ]);
+  });
+
+  it("spaces rows by their timestamps when a stream declares no rate", () => {
+    const { emit } = eegFeed(0);
+    const h = emit(
+      [
+        [0, 0],
+        [10, 0],
+      ],
+      { timestamps: [100, 100.5] },
+    );
+    expect(h.highPassed![0][1]).toBeCloseTo(
+      10 * Math.exp(-0.5 / TIME_CONSTANT),
+      12,
+    );
+  });
+
+  it("trims, clears, and resets high-passed columns with the raw values", () => {
+    // Steps of 1/128 s are exact in binary, so row 5 lands on the window edge.
+    const { stores, emit } = eegFeed(128);
+    const keep = Math.exp(-1 / 128 / TIME_CONSTANT);
+    const count = 128 * WINDOW_SECONDS + 6;
+    let h = emit(Array.from({ length: count }, (_, i) => [i, 0]));
+    // Row 4 stays as the newest row before the window.
+    expect(h.values[0][0]).toBe(4);
+    expect(h.highPassed!.map((column) => column.length)).toEqual([
+      count - 4,
+      count - 4,
+    ]);
+
+    // Clearing keeps the filter memory, so a ramp continues where it was.
+    stores.clearHistory();
+    expect(h.highPassed).toEqual([[], []]);
+    h = emit([[count, 0]]);
+    expect(h.highPassed![0][0]).toBeCloseTo(keep / (1 - keep), 6);
+
+    h = emit([[3]], { labels: ["Pz"] });
+    expect(h.highPassed).toEqual([[0]]);
+    h = emit([["blink"]], { labels: ["Pz"] });
+    expect(h.category).toBe("marker");
+    expect(h.highPassed).toBeUndefined();
+  });
+});
+
 describe("clearHistory", () => {
   it("empties buffers but keeps latest, counts, category, and other stores", () => {
     const connection = createFakeConnection();
     const stores = createStreamStores(connection);
     const disconnect = vi.spyOn(connection, "disconnect");
-    connection.emit(
-      JSON.stringify({ type: "discover_result", streams: ["EEG", "M"] }),
-    );
+    connection.emit(discovered("EEG", "M", "Quiet"));
     connection.emit(
       JSON.stringify({ streams: [rows(0, 2), markerBatch([["x", 1]])] }),
     );
     const samples = get(stores.streamSamples);
     const ordered = get(stores.orderedStreams);
+    const inactive = get(stores.inactiveStreams);
     const seen: number[] = [];
     const unsubscribe = stores.revision.subscribe((value) => {
       seen.push(value);
@@ -884,7 +1140,8 @@ describe("clearHistory", () => {
     stores.clearHistory();
     unsubscribe();
 
-    expect(seen).toEqual([1, 2]);
+    // Discovery published revision 1 and the data frame revision 2.
+    expect(seen).toEqual([2, 3]);
     const history = stores.streamHistory;
     expect(historyOf(history, "EEG")).toEqual({
       category: "numeric",
@@ -908,7 +1165,8 @@ describe("clearHistory", () => {
     });
     expect(get(stores.streamSamples)).toBe(samples);
     expect(get(stores.orderedStreams)).toBe(ordered);
-    expect(get(stores.discoveredStreams)).toEqual(["EEG", "M"]);
+    expect(get(stores.inactiveStreams)).toBe(inactive);
+    expect(inactive).toEqual(["Quiet"]);
     expect(disconnect).not.toHaveBeenCalled();
 
     connection.emit(JSON.stringify({ streams: [rows(2, 1)] }));
@@ -1020,9 +1278,7 @@ describe("orderedStreams", () => {
     const connection = createFakeConnection();
     const { orderedStreams, stop } = createStreamStores(connection);
 
-    connection.emit(
-      JSON.stringify({ type: "discover_result", streams: ["EEG"] }),
-    );
+    connection.emit(discovered("EEG"));
     expect(get(orderedStreams)).toEqual([]);
 
     connection.emit(JSON.stringify({ streams: [rows(0, 1)] }));
@@ -1293,14 +1549,15 @@ describe("frame-coalesced publication", () => {
     const ordered = recordUpdates(stores.orderedStreams);
     const marker = markerRows(0, 1);
 
-    connection.emit(frame(rows(0, MAX_POINTS)));
-    connection.emit(frame(rows(MAX_POINTS, 10), marker));
-    connection.emit(frame(rows(MAX_POINTS + 10, 5, "B")));
+    connection.emit(frame(rows(0, 12)));
+    connection.emit(frame(rows(12, 10), marker));
+    connection.emit(frame(rows(22, 5, "B")));
 
+    // Rows 11-21 fill the window; row 10 is the newest row before it.
     const history = historyOf(stores.streamHistory, "EEG");
-    expect(history.timestamps).toHaveLength(MAX_POINTS);
+    expect(history.timestamps).toHaveLength(12);
     expect(history.timestamps[0]).toBe(10);
-    expect(history.sampleCount).toBe(MAX_POINTS + 10);
+    expect(history.sampleCount).toBe(22);
     expect(historyOf(stores.streamHistory, "M").markers).toHaveLength(1);
     expect(frames.request).toHaveBeenCalledTimes(1);
     expect(revisions).toEqual([]);
@@ -1312,9 +1569,9 @@ describe("frame-coalesced publication", () => {
     expect(revisions).toEqual([1]);
     expect(samples).toHaveLength(1);
     expect(samples[0]).toEqual({
-      EEG: rows(MAX_POINTS, 10),
+      EEG: rows(12, 10),
       M: marker,
-      B: rows(MAX_POINTS + 10, 5, "B"),
+      B: rows(22, 5, "B"),
     });
     expect(ordered).toHaveLength(1);
     expect(ordered[0].map((stream) => stream.stream_name)).toEqual([
@@ -1345,16 +1602,29 @@ describe("frame-coalesced publication", () => {
     expect(historyOf(stores.streamHistory, "EEG").timestamps).toEqual([0, 1]);
   });
 
-  it("publishes discovery immediately", () => {
-    installFakeFrames();
+  it("publishes inactive streams with the revision of their frame", () => {
+    const frames = installFakeFrames();
     const connection = createFakeConnection();
-    const { discoveredStreams } = createStreamStores(connection);
+    const stores = createStreamStores(connection);
 
-    connection.emit(
-      JSON.stringify({ type: "discover_result", streams: ["EEG"] }),
-    );
+    connection.emit(discovered("EEG", "M"));
+    expect(get(stores.inactiveStreams)).toEqual([]);
+    expect(frames.pending()).toBe(1);
+    frames.runFrame();
+    expect(get(stores.inactiveStreams)).toEqual(["EEG", "M"]);
+    expect(get(stores.revision)).toBe(1);
 
-    expect(get(discoveredStreams)).toEqual(["EEG"]);
+    connection.emit(frame(rows(0, 1)));
+    // Active and inactive lists change together, never showing EEG in both.
+    expect(get(stores.inactiveStreams)).toEqual(["EEG", "M"]);
+    expect(get(stores.orderedStreams)).toEqual([]);
+    frames.runFrame();
+    expect(get(stores.inactiveStreams)).toEqual(["M"]);
+    expect(get(stores.orderedStreams)).toEqual([rows(0, 1)]);
+    expect(get(stores.revision)).toBe(2);
+
+    connection.emit(discovered("EEG", "M"));
+    expect(frames.pending()).toBe(0);
   });
 
   it("publishes synchronously without requestAnimationFrame", () => {

@@ -29,6 +29,12 @@ export const CHANNEL_COLORS = Object.freeze([
 ] as const);
 
 /**
+ * The one neutral color for every channel of an EEG stream shown in grayscale,
+ * dark enough for thin traces on the light chart background.
+ */
+export const GRAYSCALE_COLOR = "#404040";
+
+/**
  * Looks up by original channel index, never by position in a filtered list.
  * @param channelIndex - Nonnegative safe integer; invalid indices use color zero.
  * @returns The indexed color, cycling when the palette is exhausted.

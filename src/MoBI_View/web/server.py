@@ -33,8 +33,11 @@ async def ws_handler(
 ) -> None:
     """Handle a WebSocket client connection.
 
-    Registers the client with the broadcaster, listens for incoming
-    messages, and removes the client on disconnect.
+    Registers the client with the broadcaster, sends it the names of the
+    streams already being polled, listens for incoming messages, and removes
+    the client on disconnect. The names arrive in a `discover_result` message
+    so that the client can list streams that have not sent samples yet, such
+    as those found at startup.
 
     Args:
         websocket: The WebSocket connection.
@@ -43,6 +46,16 @@ async def ws_handler(
     """
     active_broadcaster.add_client(websocket)
     try:
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "discover_result",
+                    "streams": [
+                        inlet.stream_name for inlet in list(presenter.data_inlets)
+                    ],
+                }
+            )
+        )
         async for raw_message in websocket:
             await _handle_message(raw_message, websocket, presenter)
     finally:
@@ -89,12 +102,15 @@ async def _handle_discover(
 ) -> None:
     """Run stream discovery and send results to the requesting client.
 
+    Discovery deduplicates against a copy of the presenter's inlets, because
+    polling, on the broadcaster's thread, removes the inlets of lost streams.
+
     Args:
         websocket: The WebSocket connection to send the result to.
         presenter: The MainAppPresenter managing data inlets.
     """
     new_inlets = discovery.discover_and_create_inlets(
-        existing_inlets=presenter.data_inlets,
+        existing_inlets=list(presenter.data_inlets),
     )
     presenter.data_inlets.extend(new_inlets)
     stream_names = [inlet.stream_name for inlet in new_inlets]
