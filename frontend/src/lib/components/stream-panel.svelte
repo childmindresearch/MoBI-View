@@ -6,9 +6,12 @@ toggles.
 The header names the stream with its type, channel count, and measured rate.
 EEG adds stacked-view and grayscale toggles and, while stacked, amplitude
 controls. The Live badge becomes Resume live while the user inspects a zoomed
-range. `compact` renders the denser overview card, without the readings grid.
+range. A full-size card grows to show every stacked lane. `compact` renders
+the denser overview card, without the readings grid, and scrolls a tall
+stacked chart inside it.
 A marker stream shows its channel toggles only when it has more than one
-channel to filter.
+channel to filter. A marker stream of key presses and releases, such as
+keylog-lsl's, shows a keyboard instead of its marker feed, without toggles.
 -->
 <script lang="ts" module>
   import { SvelteMap } from "svelte/reactivity";
@@ -25,6 +28,11 @@ channel to filter.
   const fits = new SvelteMap<string, number>();
   /** Stream names whose EEG traces and swatches are drawn in one gray. */
   const grayscales = new SvelteMap<string, boolean>();
+  /**
+   * Marker streams that have sent key events. They keep their keyboard when
+   * Clear empties their markers.
+   */
+  const keyboards = new Set<string>();
 </script>
 
 <script lang="ts">
@@ -37,6 +45,8 @@ channel to filter.
   import PlusIcon from "@lucide/svelte/icons/plus";
   import SquareXIcon from "@lucide/svelte/icons/square-x";
 
+  import KeyboardView from "$lib/components/keyboard-view.svelte";
+  import { hasKeyEvents } from "$lib/components/keyboard-view-data";
   import StreamIcon from "$lib/components/stream-icon.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Card from "$lib/components/ui/card/index.js";
@@ -89,6 +99,7 @@ channel to filter.
   let rate = $state<number | undefined>();
   let declaredRate = $state(0);
   let isHighPassed = $state(false);
+  let isKeyboard = $state(false);
   const isMarker = $derived(category === "marker");
   const isEeg = $derived(category === "eeg");
   const visibleCount = $derived(
@@ -255,6 +266,15 @@ channel to filter.
       rate = measureRate(currentHistory);
       declaredRate = currentHistory.nominalSrate ?? 0;
       isHighPassed = currentHistory.highPassed !== undefined;
+      const markerStream = currentHistory.category === "marker";
+      if (
+        markerStream &&
+        !keyboards.has(currentName) &&
+        hasKeyEvents(currentHistory.markers)
+      ) {
+        keyboards.add(currentName);
+      }
+      isKeyboard = markerStream && keyboards.has(currentName);
     });
   });
 </script>
@@ -360,6 +380,8 @@ channel to filter.
   <Card.Content>
     {#if readings.length === 0}
       <div class="empty-state">No channels available.</div>
+    {:else if isKeyboard}
+      <KeyboardView markers={history.markers} {revision} {compact} />
     {:else if isMarker}
       <section aria-label="Marker events" class="marker-list" class:compact>
         {#if visibleCount === 0}
@@ -392,7 +414,7 @@ channel to filter.
         {/if}
       </section>
     {:else}
-      <div class="chart-shell">
+      <div class="chart-shell" class:compact>
         {#if visibleCount === 0}
           <div class="empty-state">
             All channels hidden. Show a channel to resume.
@@ -435,7 +457,7 @@ channel to filter.
       {/if}
     {/if}
 
-    {#if readings.length > 1 || (readings.length === 1 && !isMarker)}
+    {#if !isKeyboard && (readings.length > 1 || (readings.length === 1 && !isMarker))}
       <div class="channel-toolbar">
         <div>
           <strong>Channels</strong>
@@ -547,14 +569,19 @@ channel to filter.
     box-shadow: 0 0 0 4px color-mix(in oklab, var(--chart-3) 18%, transparent);
   }
 
-  /* Stacked EEG grows a lane per channel; tall charts scroll inside the shell. */
+  /* Stacked EEG grows a lane per channel. A full-size card shows every lane and
+     the page scrolls; the overview caps a tall chart and scrolls it in the
+     shell, so the other streams stay in view. */
   .chart-shell {
-    max-height: 75vh;
     overflow-x: hidden;
     overflow-y: auto;
     border: 1px solid var(--border);
     border-radius: 10px;
     background: color-mix(in oklab, var(--muted) 45%, var(--card));
+  }
+
+  .chart-shell.compact {
+    max-height: 75vh;
   }
 
   .chart-caption {

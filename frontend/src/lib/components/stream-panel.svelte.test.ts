@@ -962,6 +962,10 @@ describe("stream panel", () => {
     expect(
       document.querySelector(".channel-grid")?.classList.contains("compact"),
     ).toBe(true);
+    // Only the overview caps a tall chart's shell and scrolls it in place.
+    expect(
+      document.querySelector(".chart-shell")?.classList.contains("compact"),
+    ).toBe(true);
     expect(charts[0].options.height).toBe(260);
     expect(checkbox("Alpha").checked).toBe(true);
   });
@@ -1025,6 +1029,32 @@ describe("stream panel", () => {
     ).toBe("1 channel");
   });
 
+  it("shows key events as a keyboard without toggles and keeps it after a clear", () => {
+    const h = makeHistory();
+    h.category = "marker";
+    h.channel_labels = ["KeyboardEvent", "Spare"];
+    h.values = [];
+    h.markers = [
+      { timestamp: 1, value: '{"event":"press","key":"k"}', channelIndex: 0 },
+    ];
+    const panel = setup(h);
+    const keyboard = () =>
+      document.querySelector('svg[role="img"][aria-label="Keyboard"]');
+    expect(keyboard()).not.toBeNull();
+    expect(document.querySelector('[aria-label="Marker events"]')).toBeNull();
+    expect(document.querySelector(".channel-toolbar")).toBeNull();
+    expect(document.querySelector('g.key[data-key="k"].held')).not.toBeNull();
+    expect(charts).toHaveLength(0);
+
+    h.markers.length = 0;
+    panel.update({ revision: 1 });
+    expect(keyboard()).not.toBeNull();
+    expect(document.querySelector(".held")).toBeNull();
+    expect(document.querySelector("figcaption")?.textContent).toContain(
+      "No keys held",
+    );
+  });
+
   it("keeps responsive sizing and cleans every chart/observer after switches and unmount", async () => {
     const subscribe = channelVisibility.subscribe;
     const subscriptions: ReturnType<typeof vi.fn>[] = [];
@@ -1039,6 +1069,7 @@ describe("stream panel", () => {
     const host = charts[0].target;
     expect(host.classList.contains("min-w-0")).toBe(true);
     expect(host.parentElement?.classList.contains("chart-shell")).toBe(true);
+    expect(host.parentElement?.classList.contains("compact")).toBe(false);
     resize(observers[0], 1024);
     resize(observers[0], 100);
     expect(charts[0].setSize.mock.calls).toEqual([
