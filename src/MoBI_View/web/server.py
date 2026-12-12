@@ -12,6 +12,8 @@ import logging
 import mimetypes
 import pathlib
 import signal
+import types
+from collections.abc import Callable
 from urllib import parse
 
 from websockets import datastructures, http11
@@ -24,6 +26,15 @@ from MoBI_View.web import broadcaster
 logger = logging.getLogger("MoBI-View.web.server")
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
+
+# Windows fills Python's MIME table from the registry, where a stray entry can
+# map .js to text/plain; browsers refuse module scripts and stylesheets served
+# with the wrong type, so the page's own file types are fixed here.
+STATIC_CONTENT_TYPES = {
+    ".css": "text/css",
+    ".html": "text/html",
+    ".js": "text/javascript",
+}
 
 
 async def ws_handler(
@@ -163,6 +174,9 @@ def _serve_static_file(request_path: str) -> http11.Response:
         2. File existence - if the path is inside STATIC_DIR but does
            not point to an existing file, returns HTTP 404 Not Found.
 
+    The page's own file types get the content types in STATIC_CONTENT_TYPES;
+    others are guessed from the file extension.
+
     Args:
         request_path: The URL path from the HTTP request.
 
@@ -180,7 +194,11 @@ def _serve_static_file(request_path: str) -> http11.Response:
         return _error_response(403, "Forbidden")
     if not resolved.is_file():
         return _error_response(404, "Not Found")
-    content_type = mimetypes.guess_type(str(resolved))[0] or "application/octet-stream"
+    content_type = (
+        STATIC_CONTENT_TYPES.get(resolved.suffix.lower())
+        or mimetypes.guess_type(str(resolved))[0]
+        or "application/octet-stream"
+    )
     body = resolved.read_bytes()
     headers = datastructures.Headers([("Content-Type", content_type)])
     return http11.Response(200, "OK", headers, body)
@@ -251,7 +269,7 @@ async def _run_server_async(
     active_broadcaster.start()
 
     stop_event = asyncio.Event()
-    _register_shutdown_signals(stop_event)
+    restore_signals = _register_shutdown_signals(stop_event)
 
     handler = functools.partial(
         ws_handler,
@@ -269,16 +287,44 @@ async def _run_server_async(
             logger.info("Server listening on ws://%s:%d", host, port)
             await stop_event.wait()
     finally:
+        restore_signals()
         active_broadcaster.stop()
         logger.info("Server shut down")
 
 
-def _register_shutdown_signals(stop_event: asyncio.Event) -> None:
+def _register_shutdown_signals(stop_event: asyncio.Event) -> Callable[[], None]:
     """Register SIGINT and SIGTERM to set the stop event.
+
+    Windows event loops cannot watch signals, so there plain signal handlers
+    ask the loop to set the event instead; Ctrl+C arrives as SIGINT. The
+    returned function puts back the handlers they replaced. Elsewhere the loop
+    removes its own handlers when it closes, and the function does nothing.
 
     Args:
         stop_event: The asyncio event to set when a signal is received.
+
+    Returns:
+        A function that restores the signal handlers replaced on Windows.
     """
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop_event.set)
+    signals = (signal.SIGINT, signal.SIGTERM)
+    try:
+        for sig in signals:
+            loop.add_signal_handler(sig, stop_event.set)
+    except NotImplementedError:
+        pass
+    else:
+        return lambda: None
+
+    def request_stop(_signum: int, _frame: types.FrameType | None) -> None:
+        # Python runs this between steps of the loop's own thread, so the event
+        # is set from a scheduled callback rather than in the middle of one.
+        loop.call_soon_threadsafe(stop_event.set)
+
+    previous = {sig: signal.signal(sig, request_stop) for sig in signals}
+
+    def restore() -> None:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+    return restore

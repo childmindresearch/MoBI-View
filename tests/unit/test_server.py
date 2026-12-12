@@ -344,6 +344,28 @@ def test_serve_static_file_returns_correct_content_type(
     assert "css" in result.headers.get("Content-Type", "")
 
 
+def test_serve_static_file_fixes_page_types_when_mimetypes_is_wrong(
+    static_dir: pathlib.Path,
+) -> None:
+    """Tests page files keep their types when mimetypes reports text/plain.
+
+    A stray Windows registry entry makes mimetypes report text/plain for .js.
+    Other files still take the type mimetypes reports.
+    """
+    (static_dir / "robots.txt").write_text("")
+    paths = ["/index.html", "/style.css", "/_app/immutable/entry.js", "/robots.txt"]
+
+    with (
+        patch.object(server, "STATIC_DIR", static_dir),
+        patch.object(server.mimetypes, "guess_type", return_value=("text/plain", None)),
+    ):
+        content_types = [
+            server._serve_static_file(path).headers["Content-Type"] for path in paths
+        ]
+
+    assert content_types == ["text/html", "text/css", "text/javascript", "text/plain"]
+
+
 def test_serve_static_file_returns_404_for_missing_file(
     static_dir: pathlib.Path,
 ) -> None:
@@ -415,21 +437,27 @@ async def test_run_server_async_starts_and_stops_broadcaster(
     mock_serve = AsyncMock()
     mock_serve.__aenter__ = AsyncMock()
     mock_serve.__aexit__ = AsyncMock(return_value=False)
+    restore_signals = MagicMock()
+
+    def register_signals(event: asyncio.Event) -> MagicMock:
+        event.set()
+        return restore_signals
 
     with (
         patch.object(
             server.broadcaster, "Broadcaster", return_value=mock_bc
         ) as mock_bc_cls,
         patch.object(server.server, "serve", return_value=mock_serve) as mock_serve_fn,
-        patch.object(server, "_register_shutdown_signals") as mock_signals,
+        patch.object(
+            server, "_register_shutdown_signals", side_effect=register_signals
+        ),
     ):
-        mock_signals.side_effect = lambda event: event.set()
-
         await server._run_server_async(mock_presenter, "localhost", 8765)
 
     mock_bc_cls.assert_called_once_with(mock_presenter)
     mock_bc.start.assert_called_once()
     mock_bc.stop.assert_called_once()
+    restore_signals.assert_called_once()
 
     _, serve_kwargs = mock_serve_fn.call_args
     assert serve_kwargs["process_request"] is server.process_request
@@ -447,23 +475,65 @@ async def test_run_server_async_stops_broadcaster_on_error(
     with (
         patch.object(server.broadcaster, "Broadcaster", return_value=mock_bc),
         patch.object(server.server, "serve", return_value=mock_serve),
-        patch.object(server, "_register_shutdown_signals"),
+        patch.object(server, "_register_shutdown_signals") as mock_signals,
     ):
         with pytest.raises(OSError, match="address in use"):
             await server._run_server_async(mock_presenter, "localhost", 8765)
 
     mock_bc.stop.assert_called_once()
+    mock_signals.return_value.assert_called_once()
 
 
 async def test_register_shutdown_signals_registers_both_signals() -> None:
-    """Tests both SIGINT and SIGTERM are registered on the event loop."""
+    """Tests both signals go to the event loop and leave plain handlers alone."""
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    with patch.object(loop, "add_signal_handler") as mock_add:
-        server._register_shutdown_signals(stop_event)
+    with (
+        patch.object(loop, "add_signal_handler") as mock_add,
+        patch.object(server.signal, "signal") as mock_signal,
+    ):
+        restore = server._register_shutdown_signals(stop_event)
+        restore()
 
     mock_add.assert_has_calls(
         [call(signal.SIGINT, stop_event.set), call(signal.SIGTERM, stop_event.set)],
         any_order=False,
     )
+    mock_signal.assert_not_called()
+
+
+async def test_register_shutdown_signals_falls_back_without_loop_support() -> None:
+    """Tests Windows loops get plain handlers that set the event, then restore.
+
+    Windows event loops raise NotImplementedError from add_signal_handler.
+    """
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    previous = {signal.SIGINT: MagicMock(), signal.SIGTERM: signal.SIG_DFL}
+
+    with (
+        patch.object(loop, "add_signal_handler", side_effect=NotImplementedError),
+        patch.object(
+            server.signal, "signal", side_effect=lambda sig, _handler: previous[sig]
+        ) as mock_signal,
+    ):
+        restore = server._register_shutdown_signals(stop_event)
+        installed = [args for args, _ in mock_signal.call_args_list]
+        assert [sig for sig, _ in installed] == [signal.SIGINT, signal.SIGTERM]
+        handler = installed[0][1]
+        assert installed[1][1] is handler
+
+        handler(signal.SIGINT, None)
+        # The handler interrupts the loop's thread, so it only schedules the set.
+        assert not stop_event.is_set()
+        await asyncio.sleep(0)
+        assert stop_event.is_set()
+
+        mock_signal.reset_mock()
+        restore()
+
+    assert mock_signal.call_args_list == [
+        call(signal.SIGINT, previous[signal.SIGINT]),
+        call(signal.SIGTERM, signal.SIG_DFL),
+    ]
